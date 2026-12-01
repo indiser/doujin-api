@@ -1,5 +1,5 @@
-VERSION = 2.0.0
-CODENAME = Garbage Can
+VERSION = 3.0.0
+CODENAME = Boom Boom
 
 .PHONY: version run dev install clean
 
