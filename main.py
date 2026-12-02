@@ -1,7 +1,7 @@
 from fastapi import FastAPI, Request
+import re
 from datetime import datetime
 import json
-import re
 from curl_cffi.requests import AsyncSession
 from contextlib import asynccontextmanager
 import itertools
@@ -19,44 +19,56 @@ async def lifespan(app: FastAPI):
     yield
     await session.close()
 
-app = FastAPI(lifespan=lifespan)
+app=FastAPI(lifespan=lifespan)
 
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 async def getManga(id: int):
-    gallery_api_url = f"https://nhentai.net/api/v2/galleries/{id}?include=related"
     nhentai_url = f"https://nhentai.net/g/{id}/"
     config_api_url = "https://nhentai.net/api/v2/config"
-
+    
     try:
+        # 1. NO CUSTOM HEADERS. Let curl_cffi handle the fingerprinting automatically.
+        response = await session.get(url=nhentai_url)
+        
+        # 2. PROPER ASYNC AWAIT for the configuration API
         config_response = await session.get(url=config_api_url)
+        
+        if response.status_code != 200:
+            return {"Error": f"Failed to fetch page. Status: {response.status_code}"}
+        print(re.findall(r'data-url="([^"]+)"', response.text))
+        print("related-container" in response.text)
+
+        # Handle CDN Configuration safely
         image_servers = ["https://i.nhentai.net"]
         thumb_servers = ["https://t.nhentai.net"]
         if config_response.status_code == 200:
             config_data = config_response.json()
-            image_servers = [s.rstrip("/") for s in (config_data.get("image_servers") or image_servers)]
-            thumb_servers = [s.rstrip("/") for s in (config_data.get("thumb_servers") or thumb_servers)]
+            image_servers = config_data.get("image_servers", image_servers)
+            thumb_servers = config_data.get("thumb_servers", thumb_servers)
 
         image_pool = itertools.cycle(image_servers)
-        thumb_pool = itertools.cycle(thumb_servers)
+        
+        data_payload = {}
+        json_pattern = r'<script type="application/json" data-sveltekit-fetched data-url="/api/v2/galleries/.*?">(.*?)</script>'
+        match = re.search(json_pattern, response.text, re.DOTALL)
+        
+        # 3. STRICT VALIDATION. Do not proceed if the core payload is missing.
+        if not match:
+            return {"Error": "SvelteKit payload not found. WAF block or site structure changed."}
 
-        gallery_data = None
-        api_response = await session.get(url=gallery_api_url)
-        if api_response.status_code == 200:
-            gallery_data = api_response.json()
-        else:
-            response = await session.get(url=nhentai_url)
-            if response.status_code != 200:
-                return {"Error": f"Failed to fetch page. Status: {response.status_code}"}
+        raw_script_content = match.group(1)
+        svelte_wrapper = json.loads(raw_script_content)
+        gallery_data = json.loads(svelte_wrapper.get('body', '{}'))
 
-            json_pattern = r'<script type="application/json" data-sveltekit-fetched data-url="/api/v2/galleries/.*?">(.*?)</script>'
-            match = re.search(json_pattern, response.text, re.DOTALL)
-            if not match:
-                return {"Error": "SvelteKit payload not found. WAF block or site structure changed."}
-
-            svelte_wrapper = json.loads(match.group(1))
-            gallery_data = json.loads(svelte_wrapper.get('body', '{}'))
+        print(list(gallery_data.keys()))
+        rel = gallery_data.get('related')
+        print(type(rel), len(rel) if rel else 0)
+        print(json.dumps(rel[:1] if isinstance(rel, list) else rel, indent=4))
+        print(repr(gallery_data.get('suggestions'))[:500])
+        print(repr(gallery_data.get('cover'))[:300])
+        print(repr(gallery_data.get('title'))[:300])
 
         media_id = gallery_data.get('media_id')
         pages = gallery_data.get('pages', [])
@@ -66,8 +78,9 @@ async def getManga(id: int):
             path = page.get('path')
             if path:
                 current_server = next(image_pool)
-                page_urls.append(f"{current_server}/{path.lstrip('/')}")
+                page_urls.append(f"{current_server}/{path}")
 
+        # 4. DEFENSIVE EXTRACTION. Prevent KeyErrors from crashing the server.
         tags = gallery_data.get('tags', [])
         data_payload = {
             'id': gallery_data.get('id'),
@@ -86,30 +99,35 @@ async def getManga(id: int):
             'page_urls': page_urls
         }
 
-        recommendations = []
-        for item in gallery_data.get('related', []):
-            rec_id = item.get('id')
-            if rec_id is None:
-                continue
+        # 5. Extract the recommendations
+        thumb_pool = itertools.cycle(thumb_servers)
 
-            rec_title = item.get('english_title') or item.get('japanese_title') or "Unknown Title"
-            thumb_path = item.get('thumbnail')
-            thumbnail_url = f"{next(thumb_pool)}/{thumb_path.lstrip('/')}" if thumb_path else None
+        def build_rec(g):
+            if not isinstance(g, dict):
+                return None
+            path = g.get('thumbnail')
+            return {
+                'id': g.get('id'),
+                'title': g.get('english_title'),
+                'japanese_title': g.get('japanese_title'),
+                'num_pages': g.get('num_pages'),
+                'favorites': g.get('num_favorites', 0),
+                'thumbnail_image': f"{next(thumb_pool)}/{path}" if path else None,
+            }
 
-            recommendations.append({
-                'id': int(rec_id),
-                'title': rec_title,
-                'thumbnail_image': thumbnail_url
-            })
+        def build_list(items):
+            return [r for r in (build_rec(g) for g in (items or [])) if r]
 
-        data_payload['recommendations'] = recommendations
+        data_payload['recommendations'] = build_list(gallery_data.get('related'))
 
-        cover_path = gallery_data.get('cover', {}).get('path')
-        if cover_path:
-            data_payload['cover_image'] = f"{next(thumb_pool)}/{cover_path.lstrip('/')}"
+
+        # 6. Get the cover image
+        cover = gallery_data.get('cover')
+        cover_path = cover.get('path') if isinstance(cover, dict) else cover
+        data_payload['cover_image'] = f"{next(thumb_pool)}/{cover_path}" if cover_path else None
 
         return data_payload
-
+    
     except Exception as e:
         return {"Error": str(e)}
 
@@ -120,9 +138,10 @@ async def favicon():
 @app.get("/")
 @limiter.limit("3/second")
 async def home(request: Request):
-    return {"Message": "Go To The EndPoint Moron /manga_id=id_number or /docs for swagger fastapi documentation"}
+    return  {"Message":"Go To The EndPoint Moron /manga_id=id_number or /docs for swagger fastapi documentation"}
+
 
 @app.get("/manga_id={manga_id}")
 @limiter.limit("3/second")
-async def getData(request: Request, manga_id: int):
+async def getData(request: Request, manga_id:int):
     return await getManga(manga_id)
