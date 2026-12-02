@@ -37,8 +37,6 @@ async def getManga(id: int):
         
         if response.status_code != 200:
             return {"Error": f"Failed to fetch page. Status: {response.status_code}"}
-        print(re.findall(r'data-url="([^"]+)"', response.text))
-        print("related-container" in response.text)
 
         # Handle CDN Configuration safely
         image_servers = ["https://i.nhentai.net"]
@@ -62,13 +60,16 @@ async def getManga(id: int):
         svelte_wrapper = json.loads(raw_script_content)
         gallery_data = json.loads(svelte_wrapper.get('body', '{}'))
 
-        print(list(gallery_data.keys()))
-        rel = gallery_data.get('related')
-        print(type(rel), len(rel) if rel else 0)
-        print(json.dumps(rel[:1] if isinstance(rel, list) else rel, indent=4))
-        print(repr(gallery_data.get('suggestions'))[:500])
-        print(repr(gallery_data.get('cover'))[:300])
-        print(repr(gallery_data.get('title'))[:300])
+        # Debug lines
+        # print(re.findall(r'data-url="([^"]+)"', response.text))
+        # print("related-container" in response.text)
+        # print(list(gallery_data.keys()))
+        # rel = gallery_data.get('related')
+        # print(type(rel), len(rel) if rel else 0)
+        # print(json.dumps(rel[:1] if isinstance(rel, list) else rel, indent=4))
+        # print(repr(gallery_data.get('suggestions'))[:500])
+        # print(repr(gallery_data.get('cover'))[:300])
+        # print(repr(gallery_data.get('title'))[:300])
 
         media_id = gallery_data.get('media_id')
         pages = gallery_data.get('pages', [])
